@@ -160,3 +160,113 @@ jobs:
             - AIPortraitStudio-debug.apk: bản gỡ lỗi, cài song song được với bản release
             Mọi AI chạy trên máy, app không có quyền Internet.
           files: dist/*.apk
+
+  # Chạy app thật trên máy ảo Android 14: mở app, chạy kiểm thử đầu-cuối (AI, xóa vật thể, xuất ảnh)
+  # và đi qua từng màn hình, chụp ảnh màn hình. Kết quả ở bản phát hành "ci-smoke" (không phải bản cài).
+  smoke:
+    name: Chạy thử trên máy ảo Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Giải nén mã nguồn (khi repo chứa file zip)
+        run: |
+          if [ -f AIPortraitStudio-src.zip ]; then
+            unzip -o -q AIPortraitStudio-src.zip
+          fi
+
+      - name: Lấy model MI-GAN đã chuyển đổi từ cache
+        uses: actions/cache/restore@v4
+        with:
+          path: app/src/main/assets/models/migan_512.onnx
+          key: migan-onnx-76eb3b1a71c400ee3290524f7a11b89c-v1
+
+      - uses: actions/setup-python@v5
+        if: hashFiles('app/src/main/assets/models/migan_512.onnx') == ''
+        with:
+          python-version: '3.12'
+
+      - name: Chuẩn bị model xóa vật thể MI-GAN (nếu chưa có)
+        run: |
+          M=app/src/main/assets/models/migan_512.onnx
+          if [ ! -f "$M" ]; then
+            mkdir -p app/src/main/assets/models
+            curl -sSL -o migan_traced.pt https://github.com/Sanster/models/releases/download/migan/migan_traced.pt
+            echo "76eb3b1a71c400ee3290524f7a11b89c  migan_traced.pt" | md5sum -c -
+            python3 -m pip install --quiet "torch==2.6.0" --index-url https://download.pytorch.org/whl/cpu
+            python3 -m pip install --quiet onnx
+            python3 tools/convert_migan.py migan_traced.pt "$M"
+            rm -f migan_traced.pt
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build APK thử nghiệm (thêm x86_64 cho máy ảo) + APK kiểm thử
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug assembleDebugAndroidTest -PwithX86=true --no-daemon --stacktrace 2>&1 | tee smoke-build.log
+
+      - name: Bật KVM cho máy ảo
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Chạy app và kiểm thử trên máy ảo Android 14
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 4096M
+          disk-size: 6000M
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          disable-animations: true
+          script: bash tools/ci_smoke.sh
+
+      - name: Tóm tắt kết quả chạy thử
+        if: always()
+        run: |
+          {
+            echo "## Chạy thử trên máy ảo Android 14"
+            echo '```'
+            cat smoke/report.txt 2>/dev/null | head -300 || true
+            echo "---- kết quả kiểm thử"
+            tail -n 80 smoke/instrument.txt 2>/dev/null || true
+            echo "---- lỗi crash (nếu có)"
+            grep -A 40 "FATAL EXCEPTION" smoke/logcat.txt 2>/dev/null | head -200 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f smoke-build.log ] && grep -qE "^e: |error:|FAILED" smoke-build.log; then
+            {
+              echo "## Lỗi build thử nghiệm"
+              echo '```'
+              grep -E "^e: |error:|What went wrong|FAILED" -A4 smoke-build.log | sed -E 's#file:///home/runner/work/[^/]+/[^/]+/##' | head -300 || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Đăng ảnh chụp màn hình (bản phát hành ci-smoke)
+        if: always()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ci-smoke
+          name: Kiểm thử tự động trên máy ảo (không phải bản cài)
+          prerelease: true
+          make_latest: false
+          body: Ảnh chụp màn hình, ảnh kết quả và nhật ký của lần chạy thử gần nhất trên máy ảo Android 14. Bản để cài nằm ở các bản build-N.
+          files: |
+            smoke/*.png
+            smoke/*.jpg
+            smoke/*.txt
+            smoke/*.gz
