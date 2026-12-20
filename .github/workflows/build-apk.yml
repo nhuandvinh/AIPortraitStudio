@@ -210,10 +210,11 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Build APK thử nghiệm (thêm x86_64 cho máy ảo) + APK kiểm thử
+      # Cùng thư viện ARM64 như trên điện thoại; máy ảo x86_64 chạy chúng qua lớp dịch ARM
+      - name: Build APK thử nghiệm + APK kiểm thử
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug assembleDebugAndroidTest -PwithX86=true --no-daemon --stacktrace 2>&1 | tee smoke-build.log
+          ./gradlew assembleDebug assembleDebugAndroidTest --no-daemon --stacktrace 2>&1 | tee smoke-build.log
 
       - name: Bật KVM cho máy ảo
         run: |
