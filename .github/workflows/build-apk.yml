@@ -1,0 +1,162 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Mỗi lần đẩy mã mới thì hủy bản build cũ còn đang chạy
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        # bash -eo pipefail: lỗi của gradlew không bị "| tee" che mất
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Giải nén mã nguồn (khi repo chứa file zip)
+        run: |
+          if [ -f AIPortraitStudio-src.zip ]; then
+            unzip -o -q AIPortraitStudio-src.zip
+            echo "Đã giải nén AIPortraitStudio-src.zip"
+          fi
+
+      - name: Lấy model MI-GAN đã chuyển đổi từ cache
+        id: migan-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: app/src/main/assets/models/migan_512.onnx
+          key: migan-onnx-76eb3b1a71c400ee3290524f7a11b89c-v1
+
+      - uses: actions/setup-python@v5
+        if: hashFiles('app/src/main/assets/models/migan_512.onnx') == ''
+        with:
+          python-version: '3.12'
+
+      - name: Chuẩn bị model xóa vật thể MI-GAN (nếu chưa có)
+        run: |
+          M=app/src/main/assets/models/migan_512.onnx
+          if [ ! -f "$M" ]; then
+            mkdir -p app/src/main/assets/models
+            curl -sSL -o migan_traced.pt https://github.com/Sanster/models/releases/download/migan/migan_traced.pt
+            echo "76eb3b1a71c400ee3290524f7a11b89c  migan_traced.pt" | md5sum -c -
+            python3 -m pip install --quiet "torch==2.6.0" --index-url https://download.pytorch.org/whl/cpu
+            python3 -m pip install --quiet onnx
+            python3 tools/convert_migan.py migan_traced.pt "$M"
+            rm -f migan_traced.pt
+          fi
+          ls -la app/src/main/assets/models
+
+      - name: Lưu model MI-GAN vào cache
+        if: steps.migan-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: app/src/main/assets/models/migan_512.onnx
+          key: migan-onnx-76eb3b1a71c400ee3290524f7a11b89c-v1
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Khóa ký bản release riêng (nếu đã thêm GitHub Secrets)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.AIPS_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "AIPS_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "Dùng khóa release từ GitHub Secrets"
+          else
+            echo "Dùng khóa release có sẵn trong repo (app/aips-release.keystore)"
+          fi
+
+      - name: Kiểm thử lõi xử lý ảnh (unit test)
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest --no-daemon --stacktrace 2>&1 | tee test.log
+
+      - name: Build APK Debug + Release
+        env:
+          AIPS_KEYSTORE_PASSWORD: ${{ secrets.AIPS_KEYSTORE_PASSWORD }}
+          AIPS_KEY_ALIAS: ${{ secrets.AIPS_KEY_ALIAS }}
+          AIPS_KEY_PASSWORD: ${{ secrets.AIPS_KEY_PASSWORD }}
+        run: ./gradlew assembleDebug assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Báo lỗi biên dịch
+        if: failure()
+        run: |
+          : > errors.txt
+          for f in test.log build.log; do
+            [ -f "$f" ] || continue
+            echo "===== $f =====" >> errors.txt
+            grep -E "^e: |error:|What went wrong|Exception|FAILED|Caused by" -A4 "$f" \
+              | sed -E 's#file:///home/runner/work/[^/]+/[^/]+/##; s#/home/runner/work/[^/]+/[^/]+/##' \
+              | grep -vE "^\s+at (org\.gradle|java\.base|jdk\.|sun\.|worker\.org\.gradle)" \
+              | head -500 >> errors.txt || true
+            { grep -E "^e: " "$f" | head -40 | while IFS= read -r line; do echo "::error::$line"; done; } || true
+          done
+          {
+            echo "## Lỗi build"
+            echo '```'
+            head -c 60000 errors.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat errors.txt
+
+      - name: Lưu log khi lỗi
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            *.log
+            errors.txt
+            app/build/reports/tests/
+          if-no-files-found: ignore
+
+      - name: Gom APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/AIPortraitStudio-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/AIPortraitStudio-release.apk
+          ls -la dist
+          echo "Model AI trong APK:"
+          unzip -l dist/AIPortraitStudio-release.apk | grep "assets/models" || true
+          {
+            echo "## APK đã build xong"
+            echo '```'
+            ls -la dist
+            unzip -l dist/AIPortraitStudio-release.apk | grep "assets/models" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Lưu APK (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: AIPortraitStudio-apk
+          path: dist/*.apk
+
+      - name: Tạo bản phát hành (Releases) để tải thẳng về điện thoại
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: AI Portrait Studio – bản ${{ github.run_number }}
+          body: |
+            - AIPortraitStudio-release.apk: bản dùng chính thức (khuyên dùng)
+            - AIPortraitStudio-debug.apk: bản gỡ lỗi, cài song song được với bản release
+            Mọi AI chạy trên máy, app không có quyền Internet.
+          files: dist/*.apk
