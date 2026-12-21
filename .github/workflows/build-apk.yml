@@ -84,17 +84,32 @@ jobs:
             echo "Dùng khóa release có sẵn trong repo (app/aips-release.keystore)"
           fi
 
+      - name: Mã nguồn LibRaw (giải mã RAW) + chọn NDK/CMake có sẵn trên máy build
+        run: |
+          bash tools/fetch_libraw.sh
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          NDK_VER=$(ls "$SDK/ndk" 2>/dev/null | grep -E '^(2[6-9]|3[0-9])\.' | sort -V | tail -1 || true)
+          CMAKE_VER=$(ls "$SDK/cmake" 2>/dev/null | grep -E '^3\.(2[2-9]|3[0-9])' | sort -V | tail -1 || true)
+          echo "NDK: ${NDK_VER:-mặc định của AGP}  CMake: ${CMAKE_VER:-3.22.1}"
+          ARGS=""
+          [ -n "$NDK_VER" ] && ARGS="$ARGS -PndkVersion=$NDK_VER"
+          [ -n "$CMAKE_VER" ] && ARGS="$ARGS -PcmakeVersion=$CMAKE_VER"
+          echo "NATIVE_ARGS=$ARGS" >> "$GITHUB_ENV"
+
       - name: Kiểm thử lõi xử lý ảnh (unit test)
         run: |
+          set -o pipefail
           chmod +x gradlew
-          ./gradlew testDebugUnitTest --no-daemon --stacktrace 2>&1 | tee test.log
+          ./gradlew testDebugUnitTest $NATIVE_ARGS --no-daemon --stacktrace 2>&1 | tee test.log
 
       - name: Build APK Debug + Release
         env:
           AIPS_KEYSTORE_PASSWORD: ${{ secrets.AIPS_KEYSTORE_PASSWORD }}
           AIPS_KEY_ALIAS: ${{ secrets.AIPS_KEY_ALIAS }}
           AIPS_KEY_PASSWORD: ${{ secrets.AIPS_KEY_PASSWORD }}
-        run: ./gradlew assembleDebug assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+        run: |
+          set -o pipefail
+          ./gradlew assembleDebug assembleRelease $NATIVE_ARGS --no-daemon --stacktrace 2>&1 | tee build.log
 
       - name: Báo lỗi biên dịch
         if: failure()
@@ -134,8 +149,9 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk dist/AIPortraitStudio-debug.apk
           cp app/build/outputs/apk/release/app-release.apk dist/AIPortraitStudio-release.apk
           ls -la dist
-          echo "Model AI trong APK:"
-          unzip -l dist/AIPortraitStudio-release.apk | grep "assets/models" || true
+          echo "Model AI + thư viện trong APK:"
+          unzip -l dist/AIPortraitStudio-release.apk | grep -E "assets/models|lib/" || true
+          unzip -l dist/AIPortraitStudio-release.apk | grep -q "lib/arm64-v8a/libairaw.so" || { echo "::error::Thiếu libairaw.so (LibRaw)"; exit 1; }
           {
             echo "## APK đã build xong"
             echo '```'
@@ -158,7 +174,7 @@ jobs:
           body: |
             - AIPortraitStudio-release.apk: bản dùng chính thức (khuyên dùng)
             - AIPortraitStudio-debug.apk: bản gỡ lỗi, cài song song được với bản release
-            Mọi AI chạy trên máy, app không có quyền Internet.
+            AI chạy trên máy. AI mạng (Google Gemini) là tùy chọn, mặc định tắt: chỉ gửi ảnh khi bạn bật, nhập khóa API của bạn và đồng ý.
           files: dist/*.apk
 
   # Chạy app thật trên máy ảo Android 14: mở app, chạy kiểm thử đầu-cuối (AI, xóa vật thể, xuất ảnh)
@@ -166,7 +182,7 @@ jobs:
   smoke:
     name: Chạy thử trên máy ảo Android
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -211,10 +227,31 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       # Cùng thư viện ARM64 như trên điện thoại; máy ảo x86_64 chạy chúng qua lớp dịch ARM
+      - name: Mã nguồn LibRaw (giải mã RAW) + chọn NDK/CMake có sẵn trên máy build
+        run: |
+          bash tools/fetch_libraw.sh
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          NDK_VER=$(ls "$SDK/ndk" 2>/dev/null | grep -E '^(2[6-9]|3[0-9])\.' | sort -V | tail -1 || true)
+          CMAKE_VER=$(ls "$SDK/cmake" 2>/dev/null | grep -E '^3\.(2[2-9]|3[0-9])' | sort -V | tail -1 || true)
+          echo "NDK: ${NDK_VER:-mặc định của AGP}  CMake: ${CMAKE_VER:-3.22.1}"
+          ARGS=""
+          [ -n "$NDK_VER" ] && ARGS="$ARGS -PndkVersion=$NDK_VER"
+          [ -n "$CMAKE_VER" ] && ARGS="$ARGS -PcmakeVersion=$CMAKE_VER"
+          echo "NATIVE_ARGS=$ARGS" >> "$GITHUB_ENV"
+
+      - name: Ảnh RAW mẫu thật cho kiểm thử (Nikon NEF, bộ ảnh thử của rawpy)
+        continue-on-error: true
+        run: |
+          mkdir -p app/src/androidTest/assets
+          curl -sSL --retry 3 -o app/src/androidTest/assets/test_raw.nef https://raw.githubusercontent.com/letmaik/rawpy/main/test/iss030e122639.NEF
+          echo "c12d71393f454171c6396b5917a2529f  app/src/androidTest/assets/test_raw.nef" | md5sum -c - || rm -f app/src/androidTest/assets/test_raw.nef
+          ls -la app/src/androidTest/assets || true
+
       - name: Build APK thử nghiệm + APK kiểm thử
         run: |
+          set -o pipefail
           chmod +x gradlew
-          ./gradlew assembleDebug assembleDebugAndroidTest --no-daemon --stacktrace 2>&1 | tee smoke-build.log
+          ./gradlew assembleDebug assembleDebugAndroidTest $NATIVE_ARGS --no-daemon --stacktrace 2>&1 | tee smoke-build.log
 
       - name: Bật KVM cho máy ảo
         run: |
