@@ -27,7 +27,7 @@ jobs:
       - name: Giải nén mã nguồn (khi repo chứa file zip)
         run: |
           if [ -f AIPortraitStudio-src.zip ]; then
-            unzip -o -q AIPortraitStudio-src.zip
+            unzip -o -q -DD AIPortraitStudio-src.zip
             echo "Đã giải nén AIPortraitStudio-src.zip"
           fi
 
@@ -192,7 +192,7 @@ jobs:
       - name: Giải nén mã nguồn (khi repo chứa file zip)
         run: |
           if [ -f AIPortraitStudio-src.zip ]; then
-            unzip -o -q AIPortraitStudio-src.zip
+            unzip -o -q -DD AIPortraitStudio-src.zip
           fi
 
       - name: Lấy model MI-GAN đã chuyển đổi từ cache
